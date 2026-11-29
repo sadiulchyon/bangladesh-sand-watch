@@ -27,6 +27,7 @@ const FIRECRAWL_FLOOR = Number(env.FIRECRAWL_FLOOR || 5);   // never spend below
 const MAX_MODEL_CALLS = Number(env.MAX_MODEL_CALLS || 70);
 const MODEL = env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 const DRY_RUN = env.DRY_RUN === 'true';
+const BACKFILL = env.BACKFILL === 'true';              // one-off wide sweep of all publishers and years
 const MAX_TEXT = 24000; // characters of article body sent to the model
 
 const started = new Date(), stamp = started.toISOString();
@@ -74,6 +75,7 @@ const enTerms = ['illegal sand extraction', 'sand mining river Bangladesh', 'san
 
 // A different slice of publishers, terms and historical years every day, so runs do not repeat.
 function plannedSearches() {
+  if (BACKFILL) return backfillSearches();
   const n = Math.floor(started.getTime() / 864e5);
   const pick = (list, k, offset = 0) => Array.from({length: k}, (_, i) => list[(n * k + i + offset) % list.length]);
   const recent = new Date(started.getTime() - 14 * 864e5).toISOString().slice(0, 10);
@@ -93,6 +95,23 @@ function plannedSearches() {
     plans.push({query: bnTerms[(n + i) % bnTerms.length], language: 'bn', after_date: `${year}-01-01`, before_date: `${year}-12-31`, label: `year ${year}`});
     plans.push({query: enTerms[(n + i) % enTerms.length] + ' Bangladesh', language: 'en', after_date: `${year}-01-01`, before_date: `${year}-12-31`, label: `year ${year}`});
   }
+  return plans.slice(0, MAX_SEARCHES);
+}
+
+// Backfill: every publisher and every year back to 2010 with every term, shuffled by start time
+// so repeated runs cover different slices. Unprocessed hits stay in the backlog for later runs.
+function backfillSearches() {
+  const plans = [], thisYear = started.getUTCFullYear();
+  const english = site => /thedailystar|tbsnews|dhakatribune|newagebd|bdnews24|observerbd|daily-sun|financialexpress/.test(site);
+  for (let year = thisYear; year >= 2010; year--) {
+    for (const q of bnTerms) plans.push({query: q, language: 'bn', after_date: `${year}-01-01`, before_date: `${year}-12-31`, label: `backfill ${year}`});
+    for (const q of enTerms) plans.push({query: q + ' Bangladesh', language: 'en', after_date: `${year}-01-01`, before_date: `${year}-12-31`, label: `backfill ${year}`});
+  }
+  for (const site of publishers) for (const q of english(site) ? enTerms : bnTerms)
+    plans.push({query: q, language: english(site) ? 'en' : 'bn', include_domains: site, label: 'backfill publisher'});
+  let seed = Math.floor(started.getTime() / 6e4) % 2147483647 || 1;
+  const rand = () => (seed = seed * 48271 % 2147483647) / 2147483647;
+  for (let i = plans.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [plans[i], plans[j]] = [plans[j], plans[i]]; }
   return plans.slice(0, MAX_SEARCHES);
 }
 
@@ -494,22 +513,25 @@ for (const c of candidates) if (!discovery.some(d => d.url === c.url) && c.origi
 
 // 5. Save
 if (env.FIRECRAWL_API_KEY && usage.firecrawl.scrapes) usage.firecrawl.after = await firecrawlBalance();
-const cost = (usage.claude.inputTokens * 2 + usage.claude.outputTokens * 10 + usage.claude.cacheReadTokens * 0.1) / 1e6;
+// Sonnet rates. Other models are billed differently, so no dollar estimate is recorded for them.
+const sonnet = /sonnet/.test(MODEL);
+const cost = sonnet ? (usage.claude.inputTokens * 2 + usage.claude.outputTokens * 10 + usage.claude.cacheReadTokens * 0.1) / 1e6 : NaN;
+const costText = sonnet ? `~$${cost.toFixed(2)}` : `${usage.claude.inputTokens} in / ${usage.claude.outputTokens} out tokens`;
 const run = {
   id: runId, startedAt: stamp, finishedAt: new Date().toISOString(), status: errors.length ? 'partial' : 'completed',
   collector: 'github-actions', retrievalProvider: 'tinyfish-first', fallbackProvider: 'firecrawl', model: MODEL,
   found: candidates.length, added: records.length, fetches: fetched,
   duplicates: discovery.filter(d => d.status === 'Already archived').length,
   deferred: discovery.filter(d => ['Deferred', 'Date unresolved'].includes(d.status)).length,
-  recordIds: records.map(r => r.id), queries: searches.map(s => s.query), creditUsage: usage, estimatedModelCostUSD: Number(cost.toFixed(3)),
+  recordIds: records.map(r => r.id), queries: searches.map(s => s.query), creditUsage: usage, estimatedModelCostUSD: sonnet ? Number(cost.toFixed(3)) : null, backfill: BACKFILL || undefined,
   editorialDecision: 'Accept', editorialReviewer: `github-actions:${MODEL}`, errors: errors.slice(0, 20)};
-log(`Run ${runId}: ${records.length} added, ${run.duplicates} duplicates, ${run.deferred} deferred, ${errors.length} errors; Claude ${usage.claude.calls} calls (~$${cost.toFixed(2)}), TinyFish ${usage.tinyfish.searchRequests} searches / ${usage.tinyfish.fetchURLs} fetches, Firecrawl ${usage.firecrawl.scrapes} scrapes.`);
+log(`Run ${runId}: ${records.length} added, ${run.duplicates} duplicates, ${run.deferred} deferred, ${errors.length} errors; Claude ${usage.claude.calls} calls (${costText}), TinyFish ${usage.tinyfish.searchRequests} searches / ${usage.tinyfish.fetchURLs} fetches, Firecrawl ${usage.firecrawl.scrapes} scrapes.`);
 
 if (env.GITHUB_STEP_SUMMARY) {
   const rows = records.map(r => `| ${r.date} | ${r.source} | [${r.title.replace(/\|/g, '/').slice(0, 90)}](${r.url}) | ${r.river.replace(/\|/g, '/').slice(0, 50)} |`).join('\n');
   appendFileSync(env.GITHUB_STEP_SUMMARY, `## Collector run ${runId}${DRY_RUN ? ' (dry run, nothing saved)' : ''}\n\n` +
     `**${records.length} new records**, ${run.duplicates} duplicates, ${run.deferred} deferred, ${errors.length} errors.\n\n` +
-    `Claude ${MODEL}: ${usage.claude.calls} calls, about $${cost.toFixed(2)}. TinyFish: ${usage.tinyfish.searchRequests} searches, ${usage.tinyfish.fetchURLs} fetched URLs. ` +
+    `Claude ${MODEL}: ${usage.claude.calls} calls, ${costText}. TinyFish: ${usage.tinyfish.searchRequests} searches, ${usage.tinyfish.fetchURLs} fetched URLs. ` +
     `Firecrawl: ${usage.firecrawl.scrapes} scrapes (balance ${usage.firecrawl.before ?? '–'} → ${usage.firecrawl.after ?? usage.firecrawl.before ?? '–'}).\n\n` +
     (rows ? `| Date | Source | Title | River/site |\n|---|---|---|---|\n${rows}\n` : '') +
     (errors.length ? `\n<details><summary>Errors</summary>\n\n${errors.slice(0, 30).map(e => '- ' + e.replace(/[<>]/g, '')).join('\n')}\n</details>\n` : ''));
