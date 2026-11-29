@@ -30,6 +30,9 @@ on:
       max_searches:
         description: Maximum searches this run
         default: '24'
+      max_minutes:
+        description: Stop collecting and save after this many minutes
+        default: '45'
 
 permissions:
   contents: write   # commit the new snapshot file
@@ -64,6 +67,7 @@ jobs:
           MAX_MODEL_CALLS: ${{ inputs.max_model_calls || '70' }}
           MAX_FETCHES: ${{ inputs.max_fetches || '60' }}
           MAX_SEARCHES: ${{ inputs.max_searches || '24' }}
+          MAX_MINUTES: ${{ inputs.max_minutes || '45' }}
       # The same checks and build the Pages workflow runs, so a bad file never reaches main.
       - run: node scripts/check.mjs && node scripts/build-pages.mjs
       - name: Commit and publish
