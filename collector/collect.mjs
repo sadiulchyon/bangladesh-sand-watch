@@ -27,6 +27,7 @@ const FIRECRAWL_FLOOR = Number(env.FIRECRAWL_FLOOR || 5);   // never spend below
 const MAX_MODEL_CALLS = Number(env.MAX_MODEL_CALLS || 70);
 const MODEL = env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 const DRY_RUN = env.DRY_RUN === 'true';
+const MAX_MINUTES = Number(env.MAX_MINUTES || 45);          // stop reading and save what is done before the job times out
 const BACKFILL = env.BACKFILL === 'true';              // one-off wide sweep of all publishers and years
 const MAX_TEXT = 24000; // characters of article body sent to the model
 
@@ -415,12 +416,14 @@ const logEntry = (c, status, reason, recordId) => discovery.push({
   loggedAt: stamp, collector: 'github-actions', runId});
 
 let fetched = 0, modelFailures = 0;
-for (let start = 0; start < candidates.length && records.length < MAX_RECORDS && fetched < MAX_FETCHES; start += 10) {
+const deadline = started.getTime() + MAX_MINUTES * 6e4, outOfTime = () => Date.now() > deadline;
+for (let start = 0; start < candidates.length && records.length < MAX_RECORDS && fetched < MAX_FETCHES && !outOfTime(); start += 10) {
   const batch = candidates.slice(start, Math.min(start + 10, start + MAX_FETCHES - fetched));
   fetched += batch.length;
   const tf = await tinyfishFetch(batch.map(c => c.url));
   for (const c of batch) {
     if (records.length >= MAX_RECORDS) { logEntry(c, 'Awaiting retrieval', 'record limit for this run reached'); continue; }
+    if (outOfTime()) { logEntry(c, 'Awaiting retrieval', 'time limit for this run reached'); continue; }
     try {
       // Read: TinyFish, then direct, then Firecrawl.
       let page = tf.get(c.url), why = page?.ok ? '' : (page?.error ?? 'no TinyFish result');
